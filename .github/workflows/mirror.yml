@@ -1,0 +1,104 @@
+name: Mirror image to TCR
+
+run-name: Mirror ${{ inputs.source_image }} to ${{ inputs.target_repo }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_image:
+        description: Public source image, including registry (e.g. ghcr.io/pocket-id/pocket-id:v2)
+        required: true
+        type: string
+      target_repo:
+        description: Repository name within the TCR namespace (e.g. pocket-id)
+        required: true
+        type: string
+      target_tag:
+        description: TCR tag (defaults to the source tag or latest)
+        required: false
+        type: string
+      arch:
+        description: Linux image architecture
+        required: true
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
+
+permissions: {}
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Copy public image to TCR
+        shell: bash
+        env:
+          SOURCE_IMAGE: ${{ inputs.source_image }}
+          TARGET_REPO: ${{ inputs.target_repo }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          ARCH: ${{ inputs.arch }}
+          TCR_NAMESPACE: ${{ vars.TCR_NAMESPACE }}
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          if [[ ! "$SOURCE_IMAGE" =~ ^[a-z0-9.-]+\.[a-z0-9.-]+(:[0-9]+)?/[^[:space:]]+$ ]]; then
+            echo "::error::Include the source registry, e.g. docker.io/library/nginx:latest."
+            exit 1
+          fi
+
+          if [[ ! "$TARGET_REPO" =~ ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$ ||
+            ${#TARGET_REPO} -gt 200 ]]; then
+            echo "::error::Specify one lowercase TCR repository name without a namespace or tag."
+            exit 1
+          fi
+
+          if [[ -z "$TARGET_TAG" ]]; then
+            if [[ "$SOURCE_IMAGE" == *@* ]]; then
+              echo "::error::Set target_tag when the source image is pinned by digest."
+              exit 1
+            fi
+
+            source_name="${SOURCE_IMAGE##*/}"
+            TARGET_TAG=latest
+            if [[ "$source_name" == *:* ]]; then
+              TARGET_TAG="${source_name##*:}"
+            fi
+          fi
+
+          if [[ ! "$TARGET_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Specify a valid target image tag of at most 128 characters."
+            exit 1
+          fi
+
+          if [[ -z "$TCR_NAMESPACE" ]]; then
+            echo "::error::Set the repository variable TCR_NAMESPACE."
+            exit 1
+          fi
+
+          if [[ -z "$TCR_USERNAME" || -z "$TCR_PASSWORD" ]]; then
+            echo "::error::Set the repository secrets TCR_USERNAME and TCR_PASSWORD."
+            exit 1
+          fi
+
+          registry=ccr.ccs.tencentyun.com
+          destination="$registry/$TCR_NAMESPACE/$TARGET_REPO:$TARGET_TAG"
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$work_dir"' EXIT
+          auth_file="$work_dir/auth.json"
+          digest_file="$work_dir/digest"
+
+          printf '%s' "$TCR_PASSWORD" | skopeo login \
+            --authfile "$auth_file" --username "$TCR_USERNAME" --password-stdin "$registry"
+
+          printf 'Copying %s to %s (linux/%s)\n' "$SOURCE_IMAGE" "$destination" "$ARCH"
+          skopeo --override-os linux --override-arch "$ARCH" copy \
+            --retry-times 2 --src-no-creds --dest-authfile "$auth_file" \
+            --digestfile "$digest_file" "docker://$SOURCE_IMAGE" "docker://$destination"
+
+          {
+            printf 'Mirrored `%s` to `%s` (linux/%s).\n\n' "$SOURCE_IMAGE" "$destination" "$ARCH"
+            printf 'Destination digest: `%s`\n' "$(cat "$digest_file")"
+          } >> "$GITHUB_STEP_SUMMARY"
